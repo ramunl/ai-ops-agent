@@ -134,6 +134,49 @@ def test_failed_install_automatically_restores_original_runtime(manager):
     assert manager.store.read()["active"] is None
 
 
+def test_gateway_deploy_preserves_live_files_and_blocks_changes_to_proxy(manager):
+    target = manager.fleet["test-agent"]
+    origin = Path(git(target.repo, "remote", "get-url", "origin"))
+    source = origin / "status-web"
+    source.mkdir()
+    for name in ("server.py", "index.html", "app.js"):
+        (source / name).write_text("new dashboard")
+    (source / "styles.css").write_text("new stylesheet")
+    git(origin, "add", ".")
+    git(origin, "commit", "-m", "Gateway dashboard release")
+    git(target.repo, "pull", "--ff-only")
+    live = target.repo.parent / "live"
+    live.mkdir()
+    (live / "server.py").write_text("actual pre-manager live code")
+    (live / "server.py").chmod(0o600)
+    (live / "bin").mkdir()
+    (live / "bin/credential-state").write_text("private runtime")
+    gateway = Target("home-proxy-gateway", target.repo, None, gateway_web=live)
+    manager.fleet = {gateway.name: gateway}
+    manager.system.process = lambda _: 123
+    job = manager.reserve("deploy", gateway.name, "main")
+    assert manager.execute(job["operation"])
+    assert (live / "server.py").read_text() == "new dashboard"
+    assert (live / "bin/credential-state").read_text() == "private runtime"
+    assert not any(c[0].endswith("/bin/pip") for c in manager.system.commands)
+    assert ["systemctl", "stop", "home-gateway-status.service"] in (
+        manager.system.commands
+    )
+    (origin / "compose.yaml").write_text("services: {}")
+    git(origin, "add", ".")
+    git(origin, "commit", "-m", "Change an unsupported component")
+    job = manager.reserve("deploy", gateway.name, "main")
+    assert not manager.execute(job["operation"])
+    assert "outside the LAN web dashboard" in manager.status()["targets"][0]["error"]
+    assert (live / "server.py").read_text() == "new dashboard"
+    previous = manager.status()["targets"][0]["previous"]
+    job = manager.reserve("rollback", gateway.name, None, previous["commit"])
+    assert manager.execute(job["operation"])
+    assert (live / "server.py").read_text() == "actual pre-manager live code"
+    assert (live / "server.py").stat().st_mode & 0o777 == 0o600
+    assert not (live / "styles.css").exists()
+
+
 def test_failed_baseline_is_not_adopted_as_known_good(manager):
     manager.system.fail_restarts = 1
     job = manager.reserve("deploy", "test-agent", "main")

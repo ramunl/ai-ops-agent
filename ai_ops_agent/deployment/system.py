@@ -223,7 +223,10 @@ class System:
         try:
             with urllib.request.urlopen(target.health_url, timeout=3) as response:
                 health = json.load(response)
-            if not isinstance(health, dict) or health.get("ok") is not True:
+            key, expected = (
+                ("authenticated", False) if target.gateway_web else ("ok", True)
+            )
+            if not isinstance(health, dict) or health.get(key) is not expected:
                 raise ValueError("Unhealthy application")
         except (OSError, ValueError, urllib.error.URLError) as error:
             raise DeploymentError(
