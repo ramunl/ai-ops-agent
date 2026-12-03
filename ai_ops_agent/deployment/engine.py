@@ -6,6 +6,7 @@ import shutil
 import uuid
 from pathlib import Path
 
+from ai_ops_agent.deployment import gateway_web
 from ai_ops_agent.deployment.backup import restore, snapshot
 from ai_ops_agent.deployment.failure_reporting import FailureReporting
 from ai_ops_agent.deployment.model import DeploymentError, Store, Target, timestamp
@@ -96,7 +97,11 @@ class Manager:
             if state.get("active"):
                 raise DeploymentError("Another deployment is queued or running")
             self._prune_backups(state)
-            selected = list(self.fleet) if name == "all" else [name]
+            selected = (
+                [item for item, target in self.fleet.items() if not target.gateway_web]
+                if name == "all"
+                else [name]
+            )
             commits = {}
             job = {
                 "operation": uuid.uuid4().hex,
@@ -240,9 +245,12 @@ class Manager:
 
     def _identity(self, target: Target, ref: str) -> dict:
         version = target.repo / "VERSION"
+        label = version.read_text().strip() if version.is_file() else "unknown"
+        if target.gateway_web:
+            label = "Previous live files" if ref == "bootstrap" else "LAN dashboard"
         return {
             "commit": self.system.git(target, "rev-parse", "HEAD"),
-            "version": version.read_text().strip() if version.is_file() else "unknown",
+            "version": label,
             "ref": ref,
             "verified_at": timestamp(),
         }
@@ -268,7 +276,11 @@ class Manager:
         """Gate a deployment on the live release starting and verifying."""
         self._checked_commit(state, target)
         # Reverification also bootstraps a pre-manager checkout, proving its process.
-        self.system.restart(target)
+        if target.gateway_web:
+            self.system.process(target)
+            self.system.application_health(target)
+        else:
+            self.system.restart(target)
         return self._verified_current(state, target)
 
     def _probe_current(self, state: dict, target: Target) -> DeploymentError | None:
@@ -294,7 +306,18 @@ class Manager:
         try:
             self.system.log(target, f"{job['operation']} {job['action']} started")
             self.system.clean(target)
-            if job["action"] == "rollback":
+            is_rollback = job["action"] == "rollback"
+            if target.gateway_web:
+                stage = "preflight"
+                managed = (record.get("current") or {}).get("ref") not in (
+                    None,
+                    "bootstrap",
+                )
+                old_names, new_names = gateway_web.prepare(
+                    self.system, target, job["commits"][name], managed, is_rollback
+                )
+                stage = "baseline"
+            if is_rollback:
                 # A broken current release must not block restoring its predecessor.
                 startup_failure = self._probe_current(state, target)
                 if startup_failure:
@@ -316,7 +339,10 @@ class Manager:
             else:
                 baseline = self._baseline(state, target)
             stage = "snapshot"
-            snapshot(target, backup_path)
+            if target.gateway_web:
+                gateway_web.snapshot(target, backup_path, old_names | new_names)
+            else:
+                snapshot(target, backup_path)
             job["recovery"] = {
                 "target": name,
                 "baseline": baseline,
@@ -331,15 +357,18 @@ class Manager:
             self.system.run(["systemctl", "stop", target.service], timeout=60)
             stage = "checkout"
             self.system.checkout(target, job["commits"][name])
-            if job["action"] == "rollback":
+            if is_rollback:
                 requested_ref = record["previous"]["ref"]
                 stage = "rollback"
-                restore(target, Path(record["previous"]["backup"]))
+                self._restore(target, Path(record["previous"]["backup"]))
                 self.system.run(["systemctl", "daemon-reload"])
             else:
                 requested_ref = job["requested_ref"] or "main"
                 stage = "install"
-                self.system.install(target)
+                if target.gateway_web:
+                    gateway_web.install(target, old_names, new_names)
+                else:
+                    self.system.install(target)
             stage = "health"
             self.system.restart(target)
             if startup_failure:
@@ -417,6 +446,13 @@ class Manager:
             self.store.write(state)
             return False
 
+    @staticmethod
+    def _restore(target: Target, source: Path) -> None:
+        if target.gateway_web:
+            gateway_web.restore(target, source)
+        else:
+            restore(target, source)
+
     def _recover_interrupted(self, state: dict, job: dict) -> bool:
         recovery = job["recovery"]
         target = self.fleet[recovery["target"]]
@@ -438,7 +474,7 @@ class Manager:
         try:
             self.system.run(["systemctl", "stop", target.service], timeout=60)
             self.system.checkout(target, recovery["baseline"]["commit"])
-            restore(target, Path(recovery["backup"]))
+            self._restore(target, Path(recovery["backup"]))
             self.system.run(["systemctl", "daemon-reload"])
             self.system.restart(target)
             record.update(

@@ -23,14 +23,17 @@ class Target:
 
     name: str
     repo: Path
-    venv: Path
+    venv: Path | None
     artifacts: tuple[tuple[str, Path, int], ...] = ()
     health_url: str | None = None
     log_file: Path | None = None
+    gateway_web: Path | None = None
 
     @property
     def service(self) -> str:
         """Return the fixed systemd service name."""
+        if self.gateway_web is not None:
+            return "home-gateway-status.service"
         return f"{self.name}.service"
 
 
@@ -70,6 +73,18 @@ def targets() -> dict[str, Target]:
             tuple(artifacts),
             "http://127.0.0.1:8787/healthz" if name == "ai-dashboard" else None,
             Path(f"/var/log/{name}/update.log"),
+        )
+    gateway = Path("/opt/home-proxy-gateway")
+    web = Path("/home/roman/Documents/vpn/gateway-stack/status-web")
+    if (gateway / ".git").is_dir() and web.is_dir():
+        name = "home-proxy-gateway"
+        result[name] = Target(
+            name,
+            gateway,
+            None,
+            health_url="http://192.168.1.131:9180/api/auth",
+            log_file=Path(f"/var/log/{name}/update.log"),
+            gateway_web=web,
         )
     return result
 

@@ -113,7 +113,29 @@ class System:
                 "ssh -i /root/.ssh/ai_agent_deploy -o IdentitiesOnly=yes "
                 "-o StrictHostKeyChecking=accept-new",
             )
-        return self.run(["git", "-C", str(target.repo), *args], environment=environment)
+        try:
+            return self.run(
+                ["git", "-C", str(target.repo), *args], environment=environment
+            )
+        except CommandError as error:
+            operation = (
+                args[0]
+                if args
+                and args[0]
+                in {
+                    "fetch",
+                    "rev-parse",
+                    "status",
+                    "checkout",
+                    "submodule",
+                    "ls-remote",
+                    "ls-tree",
+                    "diff",
+                }
+                else "operation"
+            )
+            message = str(error).removeprefix("git ")
+            raise CommandError(f"git {operation} {message}", error.exit_code) from error
 
     def clean(self, target: Target) -> None:
         """Refuse any tracked or untracked work, including submodule changes."""
@@ -223,7 +245,10 @@ class System:
         try:
             with urllib.request.urlopen(target.health_url, timeout=3) as response:
                 health = json.load(response)
-            if not isinstance(health, dict) or health.get("ok") is not True:
+            key, expected = (
+                ("authenticated", False) if target.gateway_web else ("ok", True)
+            )
+            if not isinstance(health, dict) or health.get(key) is not expected:
                 raise ValueError("Unhealthy application")
         except (OSError, ValueError, urllib.error.URLError) as error:
             raise DeploymentError(
