@@ -9,11 +9,19 @@ import pytest
 from ai_ops_agent.deployment.cli import parser, recover, schedule
 from ai_ops_agent.deployment.engine import Manager
 from ai_ops_agent.deployment.model import DeploymentError, Store, Target, targets
-from ai_ops_agent.deployment.system import System
+from ai_ops_agent.deployment.system import CommandError, System
 
 
 def git(path, *args):
     return subprocess.check_output(["git", "-C", str(path), *args], text=True).strip()
+
+
+def test_failed_git_preflight_identifies_operation_without_remote_details(tmp_path):
+    target = Target("ai-ops-agent", tmp_path, None)
+    with pytest.raises(CommandError) as failure:
+        System().git(target, "fetch", "private-remote")
+    assert str(failure.value) == "git fetch failed (exit 128)"
+    assert failure.value.exit_code == 128
 
 
 class FakeSystem(System):
